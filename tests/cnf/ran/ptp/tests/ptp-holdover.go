@@ -8,6 +8,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	prometheusv1 "github.com/prometheus/client_golang/api/prometheus/v1"
+	"github.com/redhat-cne/sdk-go/pkg/event"
 	eventptp "github.com/redhat-cne/sdk-go/pkg/event/ptp"
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/ptp"
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/reportxml"
@@ -111,8 +112,413 @@ var _ = Describe("PTP Holdover", Label(tsparams.LabelTBCTSCHoldover), func() {
 		// 83300 - Verifies t-bc transition from holdover-out-of-spec to freerun when localmaxholdoveroffset reached
 		It("verifies t-bc transition from holdover-out-of-spec to freerun when localmaxholdoveroffset reached",
 			reportxml.ID("83300"), func() {
-				assertHoldoverOutOfSpecToFreerun(testData, profiles.HoldoverPluginSettingsWithOutOfSpec,
-					timeout, profiles.TBCClockClasses(), true)
+				desiredHoldoverSettings := profiles.HoldoverPluginSettingsWithOutOfSpec
+				expectedClockClasses := profiles.TBCClockClasses()
+
+				currentHoldoverSettings, err := profiles.GetHoldoverSettings(RANConfig.Spoke1APIClient, testData.ProfileInfo)
+				Expect(err).ToNot(HaveOccurred(), "Failed to get current holdover settings")
+
+				eventPod, err := consumer.GetConsumerPodforNode(RANConfig.Spoke1APIClient, testData.NodeName)
+				Expect(err).ToNot(HaveOccurred(), "Failed to get consumer pod for node")
+
+				// Setting holdover settings
+				if desiredHoldoverSettings == *currentHoldoverSettings {
+					originalHoldoverSettings := *currentHoldoverSettings
+
+					By("setting test case holdover settings")
+
+					err = profiles.ApplyHoldoverSettings(RANConfig.Spoke1APIClient, testData.ProfileInfo, desiredHoldoverSettings)
+					Expect(err).ToNot(HaveOccurred(), "Failed to apply holdover settings")
+
+					DeferCleanup(func() {
+						By("restoring original holdover settings")
+
+						restoreErr := profiles.ApplyHoldoverSettings(
+							RANConfig.Spoke1APIClient, testData.ProfileInfo, originalHoldoverSettings)
+						Expect(restoreErr).ToNot(HaveOccurred(), "Failed to restore holdover settings")
+
+						restoreTime := time.Now()
+
+						restoreErr = profiles.WaitForHoldoverSettingsApplied(
+							RANConfig.Spoke1APIClient, testData.NodeName, testData.ProfileInfo, restoreTime, 5*time.Minute,
+							RANConfig.Spoke1OperatorVersions[ranparam.PTP])
+						Expect(restoreErr).ToNot(HaveOccurred(), "Daemon did not reload after restore")
+
+						restoreTime = time.Now()
+
+						By("waiting for clock state LOCKED event")
+						// Assert Events which appear during locking occurred within the time window.
+						// Last - Last which happened, discard / ignore previous.
+						// Only - The only event which happened, fail if anything else.
+						//lockedEvents := []event.Event{
+						//	{
+						//		Type: string(eventptp.PtpStateChange),
+						//		Data: &event.Data{
+						//			Values: []event.DataValue{{
+						//				Resource: "",
+						//				DataType: "metric",
+						//				Value:    eventptp.LOCKED,
+						//			}},
+						//		},
+						//	},
+						//}
+						//_, err = events.WaitForEvents(eventPod, restoreTime, timeout, lockedEvents)
+
+						// lockedFilter := events.All(
+						// 	events.IsType(eventptp.PtpStateChange),
+						// 	events.HasValue(events.WithSyncState(eventptp.LOCKED)),
+						// )
+						// err = events.WaitForEvent(eventPod, restoreTime, timeout, lockedFilter)
+						// Expect(err).ToNot(HaveOccurred(), "Failed to wait for LOCKED event")
+
+						By(fmt.Sprintf("waiting for clock class %d event", expectedClockClasses.Locked))
+
+						clockClassFilter := events.All(
+							events.IsType(eventptp.PtpClockClassChange),
+							events.HasValue(events.WithMetric(int64(expectedClockClasses.Locked))),
+						)
+						err = events.WaitForEvent(eventPod, restoreTime, timeout, clockClassFilter)
+						Expect(err).ToNot(HaveOccurred(), "Failed to wait for clock class %d event", expectedClockClasses.Locked)
+
+						By(fmt.Sprintf("validating metrics: clock class %d, clock state LOCKED", expectedClockClasses.Locked))
+
+						clockStateQuery := metrics.ClockStateQuery{
+							Node:    metrics.Equals(testData.NodeName),
+							Process: metrics.Equals(metrics.ProcessTBC),
+						}
+						err = metrics.AssertQuery(context.TODO(), prometheusAPI, clockStateQuery, metrics.ClockStateLocked,
+							metrics.AssertWithTimeout(1*time.Minute))
+						Expect(err).ToNot(HaveOccurred(), "Failed to assert clock state LOCKED in metrics")
+
+						clockClassQuery := metrics.ClockClassQuery{
+							Node:    metrics.Equals(testData.NodeName),
+							Process: metrics.Equals(metrics.ProcessPTP4L),
+							Config:  metrics.Equals(testData.ConfigFile),
+						}
+						err = metrics.AssertQuery(context.TODO(), prometheusAPI, clockClassQuery, expectedClockClasses.Locked,
+							metrics.AssertWithTimeout(1*time.Minute))
+						Expect(err).ToNot(HaveOccurred(), "Failed to assert clock class %d in metrics", expectedClockClasses.Locked)
+
+						for nicName := range iface.GroupInterfacesByNIC(testData.UpstreamIfaces) {
+							By(fmt.Sprintf("validating metrics: DPLL phase LOCKED_HO_ACQ on interface %s", nicName))
+
+							phaseStatusQuery := metrics.PhaseStatusQuery{
+								Node:      metrics.Equals(testData.NodeName),
+								Interface: metrics.Equals(nicName),
+								From:      metrics.Equals(metrics.ProcessDPLL),
+								Process:   metrics.Equals(metrics.ProcessDPLL),
+							}
+							err := metrics.AssertQuery(
+								context.TODO(), prometheusAPI, phaseStatusQuery, metrics.PhaseStateLockedHoldoverAcquired,
+								metrics.AssertWithTimeout(1*time.Minute))
+							Expect(err).ToNot(HaveOccurred(), "Failed to assert DPLL phase state LOCKED_HO_ACQ on interface %s", nicName)
+						}
+					})
+
+					setTime := time.Now()
+
+					err = profiles.WaitForHoldoverSettingsApplied(
+						RANConfig.Spoke1APIClient, testData.NodeName, testData.ProfileInfo, setTime, 3*time.Minute,
+						RANConfig.Spoke1OperatorVersions[ranparam.PTP])
+					Expect(err).ToNot(HaveOccurred(), "Daemon did not reload after config change")
+
+					By("waiting for clock state LOCKED event")
+
+					lockedFilter := events.All(
+						events.IsType(eventptp.PtpStateChange),
+						events.HasValue(events.WithSyncState(eventptp.LOCKED)),
+					)
+					err = events.WaitForEvent(eventPod, setTime, timeout, lockedFilter)
+					Expect(err).ToNot(HaveOccurred(), "Failed to wait for LOCKED event")
+
+					By(fmt.Sprintf("waiting for clock class %d event", expectedClockClasses.Locked))
+
+					clockClassFilter := events.All(
+						events.IsType(eventptp.PtpClockClassChange),
+						events.HasValue(events.WithMetric(int64(expectedClockClasses.Locked))),
+					)
+					err = events.WaitForEvent(eventPod, setTime, timeout, clockClassFilter)
+					Expect(err).ToNot(HaveOccurred(), "Failed to wait for clock class %d event", expectedClockClasses.Locked)
+
+					By(fmt.Sprintf("validating metrics: clock class %d, clock state LOCKED", expectedClockClasses.Locked))
+
+					clockStateQuery := metrics.ClockStateQuery{
+						Node:    metrics.Equals(testData.NodeName),
+						Process: metrics.Equals(metrics.ProcessTBC),
+					}
+					err = metrics.AssertQuery(context.TODO(), prometheusAPI, clockStateQuery, metrics.ClockStateLocked,
+						metrics.AssertWithTimeout(1*time.Minute))
+					Expect(err).ToNot(HaveOccurred(), "Failed to assert clock state LOCKED in metrics")
+
+					clockClassQuery := metrics.ClockClassQuery{
+						Node:    metrics.Equals(testData.NodeName),
+						Process: metrics.Equals(metrics.ProcessPTP4L),
+						Config:  metrics.Equals(testData.ConfigFile),
+					}
+					err = metrics.AssertQuery(context.TODO(), prometheusAPI, clockClassQuery, expectedClockClasses.Locked,
+						metrics.AssertWithTimeout(1*time.Minute))
+					Expect(err).ToNot(HaveOccurred(), "Failed to assert clock class %d in metrics", expectedClockClasses.Locked)
+
+					for nicName := range iface.GroupInterfacesByNIC(testData.UpstreamIfaces) {
+						By(fmt.Sprintf("validating metrics: DPLL phase LOCKED_HO_ACQ on interface %s", nicName))
+
+						phaseStatusQuery := metrics.PhaseStatusQuery{
+							Node:      metrics.Equals(testData.NodeName),
+							Interface: metrics.Equals(nicName),
+							From:      metrics.Equals(metrics.ProcessDPLL),
+							Process:   metrics.Equals(metrics.ProcessDPLL),
+						}
+						err := metrics.AssertQuery(
+							context.TODO(), prometheusAPI, phaseStatusQuery, metrics.PhaseStateLockedHoldoverAcquired,
+							metrics.AssertWithTimeout(1*time.Minute))
+						Expect(err).ToNot(HaveOccurred(), "Failed to assert DPLL phase state LOCKED_HO_ACQ on interface %s", nicName)
+					}
+				}
+
+				// Holdover-in-spec
+				By("setting upstream clock interfaces down to enter holdover-in-spec")
+
+				ifaceDownTime := time.Now()
+
+				DeferCleanup(func() {
+					By("restoring upstream interfaces and waiting for relock")
+
+					err := iface.SetInterfacesStatus(
+						RANConfig.Spoke1APIClient, testData.NodeName, testData.UpstreamIfaces, iface.InterfaceStateUp)
+					Expect(err).ToNot(HaveOccurred(), "Failed to restore upstream clock interfaces")
+
+					clockStateQuery := metrics.ClockStateQuery{
+						Node:    metrics.Equals(testData.NodeName),
+						Process: metrics.Equals(metrics.ProcessTBC),
+					}
+					err = metrics.AssertQuery(context.TODO(), prometheusAPI, clockStateQuery, metrics.ClockStateLocked,
+						metrics.AssertWithStableDuration(5*time.Second),
+						metrics.AssertWithTimeout(3*time.Minute))
+					Expect(err).ToNot(HaveOccurred(), "Clock did not return to LOCKED after restoration")
+				})
+
+				err = iface.SetInterfacesStatus(RANConfig.Spoke1APIClient,
+					testData.NodeName, testData.UpstreamIfaces, iface.InterfaceStateDown)
+				Expect(err).ToNot(HaveOccurred(), "Failed to set upstream clock interfaces down")
+
+				By("waiting for clock state HOLDOVER event")
+
+				holdoverFilter := events.All(
+					events.IsType(eventptp.PtpStateChange),
+					events.HasValue(events.WithSyncState(eventptp.HOLDOVER)),
+				)
+				err = events.WaitForEvent(eventPod, ifaceDownTime, timeout, holdoverFilter)
+				Expect(err).ToNot(HaveOccurred(), "Failed to wait for HOLDOVER event")
+
+				By(fmt.Sprintf("waiting for clock class %d event", expectedClockClasses.HoldoverInSpec))
+
+				holdoverClockClassFilter := events.All(
+					events.IsType(eventptp.PtpClockClassChange),
+					events.HasValue(events.WithMetric(int64(expectedClockClasses.HoldoverInSpec))),
+				)
+				err = events.WaitForEvent(eventPod, ifaceDownTime, timeout, holdoverClockClassFilter)
+				Expect(err).ToNot(HaveOccurred(), "Failed to wait for clock class %d event", expectedClockClasses.HoldoverInSpec)
+
+				By(fmt.Sprintf(
+					"validating metrics: clock class %d, clock state HOLDOVER", expectedClockClasses.HoldoverInSpec))
+
+				holdoverClockStateQuery := metrics.ClockStateQuery{
+					Node:    metrics.Equals(testData.NodeName),
+					Process: metrics.Equals(metrics.ProcessTBC),
+				}
+				err = metrics.AssertQuery(context.TODO(), prometheusAPI, holdoverClockStateQuery, metrics.ClockStateHoldover,
+					metrics.AssertWithTimeout(1*time.Minute))
+				Expect(err).ToNot(HaveOccurred(), "Failed to assert clock state HOLDOVER in metrics")
+
+				holdoverClockClassQuery := metrics.ClockClassQuery{
+					Node:    metrics.Equals(testData.NodeName),
+					Process: metrics.Equals(metrics.ProcessPTP4L),
+					Config:  metrics.Equals(testData.ConfigFile),
+				}
+
+				err = metrics.AssertQuery(
+					context.TODO(), prometheusAPI, holdoverClockClassQuery, expectedClockClasses.HoldoverInSpec,
+					metrics.AssertWithTimeout(1*time.Minute))
+				Expect(err).ToNot(HaveOccurred(), "Failed to assert clock class %d in metrics", expectedClockClasses.HoldoverInSpec)
+
+				// Holdover-out-of-spec
+				By(fmt.Sprintf("waiting for clock class %d event (holdover-out-of-spec)", expectedClockClasses.HoldoverOutOfSpec))
+
+				HoOutOfSpecClockClassFilter := events.All(
+					events.IsType(eventptp.PtpClockClassChange),
+					events.HasValue(events.WithMetric(int64(expectedClockClasses.HoldoverOutOfSpec))),
+				)
+				err = events.WaitForEvent(eventPod, ifaceDownTime, timeout, HoOutOfSpecClockClassFilter)
+				Expect(err).ToNot(HaveOccurred(), "Failed to wait for clock class %d event", expectedClockClasses.HoldoverOutOfSpec)
+
+				By(fmt.Sprintf("validating metrics: clock class %d, clock state HOLDOVER", expectedClockClasses.HoldoverOutOfSpec))
+
+				HoOutOfSpecClockStateQuery := metrics.ClockStateQuery{
+					Node:    metrics.Equals(testData.NodeName),
+					Process: metrics.Equals(metrics.ProcessTBC),
+				}
+				err = metrics.AssertQuery(
+					context.TODO(), prometheusAPI, HoOutOfSpecClockStateQuery, metrics.ClockStateHoldover,
+					metrics.AssertWithTimeout(1*time.Minute))
+				Expect(err).ToNot(HaveOccurred(), "Failed to assert clock state HOLDOVER in metrics")
+
+				HoOutOfSpecClockClassQuery := metrics.ClockClassQuery{
+					Node:    metrics.Equals(testData.NodeName),
+					Process: metrics.Equals(metrics.ProcessPTP4L),
+					Config:  metrics.Equals(testData.ConfigFile),
+				}
+				err = metrics.AssertQuery(
+					context.TODO(), prometheusAPI, HoOutOfSpecClockClassQuery, expectedClockClasses.HoldoverOutOfSpec,
+					metrics.AssertWithTimeout(1*time.Minute))
+				Expect(err).ToNot(HaveOccurred(),
+					"Failed to assert clock class %d in metrics", expectedClockClasses.HoldoverOutOfSpec)
+
+				// Freerun
+				By("waiting for clock state FREERUN event")
+
+				freerunFilter := events.All(
+					events.IsType(eventptp.PtpStateChange),
+					events.HasValue(events.WithSyncState(eventptp.FREERUN)),
+				)
+				err = events.WaitForEvent(eventPod, ifaceDownTime, timeout, freerunFilter)
+				Expect(err).ToNot(HaveOccurred(), "Failed to wait for FREERUN event")
+
+				By(fmt.Sprintf("waiting for clock class %d event", expectedClockClasses.Freerun))
+
+				freerunClockClassFilter := events.All(
+					events.IsType(eventptp.PtpClockClassChange),
+					events.HasValue(events.WithMetric(int64(expectedClockClasses.Freerun))),
+				)
+				err = events.WaitForEvent(eventPod, ifaceDownTime, timeout, freerunClockClassFilter)
+				Expect(err).ToNot(HaveOccurred(), "Failed to wait for clock class %d event", expectedClockClasses.Freerun)
+
+				By("waiting for os-clock-sync-state FREERUN event for CLOCK_REALTIME")
+
+				osClockFreerunFilter := events.All(
+					events.IsType(eventptp.OsClockSyncStateChange),
+					events.HasValue(events.WithSyncState(eventptp.FREERUN), events.OnInterface(iface.ClockRealtime)),
+				)
+				err = events.WaitForEvent(eventPod, ifaceDownTime, timeout, osClockFreerunFilter)
+				Expect(err).ToNot(HaveOccurred(),
+					"Failed to wait for os-clock-sync-state FREERUN event for CLOCK_REALTIME on node %s", testData.NodeName)
+
+				By(fmt.Sprintf("validating metrics: clock class %d, clock state FREERUN", expectedClockClasses.Freerun))
+
+				freerunClockStateQuery := metrics.ClockStateQuery{
+					Node:    metrics.Equals(testData.NodeName),
+					Process: metrics.Equals(metrics.ProcessTBC),
+				}
+				err = metrics.AssertQuery(context.TODO(), prometheusAPI, freerunClockStateQuery, metrics.ClockStateFreerun,
+					metrics.AssertWithTimeout(1*time.Minute))
+				Expect(err).ToNot(HaveOccurred(), "Failed to assert clock state FREERUN in metrics")
+
+				freerunClockClassQuery := metrics.ClockClassQuery{
+					Node:    metrics.Equals(testData.NodeName),
+					Process: metrics.Equals(metrics.ProcessPTP4L),
+					Config:  metrics.Equals(testData.ConfigFile),
+				}
+				err = metrics.AssertQuery(context.TODO(), prometheusAPI, freerunClockClassQuery, expectedClockClasses.Freerun,
+					metrics.AssertWithTimeout(1*time.Minute))
+				Expect(err).ToNot(HaveOccurred(), "Failed to assert clock class %d in metrics", expectedClockClasses.Freerun)
+
+				// Restore Locked
+				By("setting upstream clock interfaces up to return to locked")
+
+				ifaceUpTime := time.Now()
+
+				err = iface.SetInterfacesStatus(RANConfig.Spoke1APIClient,
+					testData.NodeName, testData.UpstreamIfaces, iface.InterfaceStateUp)
+				Expect(err).ToNot(HaveOccurred(), "Failed to set upstream clock interfaces up")
+
+				By("waiting for clock state LOCKED event")
+
+				lockedFilter := events.All(
+					events.IsType(eventptp.PtpStateChange),
+					events.HasValue(events.WithSyncState(eventptp.LOCKED)),
+				)
+				err = events.WaitForEvent(eventPod, ifaceUpTime, timeout, lockedFilter)
+				Expect(err).ToNot(HaveOccurred(), "Failed to wait for LOCKED event")
+
+				By(fmt.Sprintf("waiting for clock class %d event", expectedClockClasses.Locked))
+
+				clockClassFilter := events.All(
+					events.IsType(eventptp.PtpClockClassChange),
+					events.HasValue(events.WithMetric(int64(expectedClockClasses.Locked))),
+				)
+				err = events.WaitForEvent(eventPod, ifaceUpTime, timeout, clockClassFilter)
+				Expect(err).ToNot(HaveOccurred(), "Failed to wait for clock class %d event", expectedClockClasses.Locked)
+
+				By(fmt.Sprintf("validating metrics: clock class %d, clock state LOCKED", expectedClockClasses.Locked))
+
+				lockedClockStateQuery := metrics.ClockStateQuery{
+					Node:    metrics.Equals(testData.NodeName),
+					Process: metrics.Equals(metrics.ProcessTBC),
+				}
+				err = metrics.AssertQuery(context.TODO(), prometheusAPI, lockedClockStateQuery, metrics.ClockStateLocked,
+					metrics.AssertWithTimeout(1*time.Minute))
+				Expect(err).ToNot(HaveOccurred(), "Failed to assert clock state LOCKED in metrics")
+
+				lockedClockClassQuery := metrics.ClockClassQuery{
+					Node:    metrics.Equals(testData.NodeName),
+					Process: metrics.Equals(metrics.ProcessPTP4L),
+					Config:  metrics.Equals(testData.ConfigFile),
+				}
+				err = metrics.AssertQuery(context.TODO(), prometheusAPI, lockedClockClassQuery, expectedClockClasses.Locked,
+					metrics.AssertWithTimeout(1*time.Minute))
+				Expect(err).ToNot(HaveOccurred(), "Failed to assert clock class %d in metrics", expectedClockClasses.Locked)
+
+				for nicName := range iface.GroupInterfacesByNIC(testData.UpstreamIfaces) {
+					By(fmt.Sprintf("validating metrics: DPLL phase LOCKED_HO_ACQ on interface %s", nicName))
+
+					phaseStatusQuery := metrics.PhaseStatusQuery{
+						Node:      metrics.Equals(testData.NodeName),
+						Interface: metrics.Equals(nicName),
+						From:      metrics.Equals(metrics.ProcessDPLL),
+						Process:   metrics.Equals(metrics.ProcessDPLL),
+					}
+					err := metrics.AssertQuery(
+						context.TODO(), prometheusAPI, phaseStatusQuery, metrics.PhaseStateLockedHoldoverAcquired,
+						metrics.AssertWithTimeout(1*time.Minute))
+					Expect(err).ToNot(HaveOccurred(), "Failed to assert DPLL phase state LOCKED_HO_ACQ on interface %s", nicName)
+				}
+			})
+
+		It("verifies t-bc scaffolding for development",
+			reportxml.ID("temporary"), func() {
+				restoreTime := time.Now()
+				eventPod, err := consumer.GetConsumerPodforNode(RANConfig.Spoke1APIClient, testData.NodeName)
+				Expect(err).ToNot(HaveOccurred(), "Failed to get consumer pod for node")
+
+				By("waiting for locked events")
+
+				sampleMatchers := []events.Matcher{
+					events.MatcherOnlyOnce(
+						"state-change-ex-oo-locked",
+						event.Event{
+							Type: string(eventptp.PtpStateChange),
+							Data: &event.Data{
+								Values: []event.DataValue{{
+									DataType: event.NOTIFICATION,
+									Value:    eventptp.LOCKED,
+								}},
+							},
+						},
+						true),
+					events.MatcherNever(
+						"state-change-never-freerun",
+						event.Event{
+							Type: string(eventptp.PtpStateChange),
+							Data: &event.Data{
+								Values: []event.DataValue{{
+									DataType: event.NOTIFICATION,
+									Value:    eventptp.LOCKED,
+								}},
+							},
+						}),
+				}
+
+				_, err = events.WaitForEvents(eventPod, restoreTime, timeout, sampleMatchers)
+				Expect(err).ToNot(HaveOccurred(), "Failed to wait for locked events")
 			})
 	})
 

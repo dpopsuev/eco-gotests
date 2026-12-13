@@ -106,6 +106,8 @@ linters:
             - golang.org/x/exp/constraints
             - github.com/redhat-cne/sdk-go
             - github.com/prometheus-operator/prometheus-operator
+            - github.com/go-logfmt/logfmt
+            - github.com/davecgh/go-spew/spew
           deny:
             - pkg: github.com/onsi**
     funlen:

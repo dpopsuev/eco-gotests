@@ -15,6 +15,7 @@ require (
 	github.com/containers/image/v5 v5.36.2
 	github.com/coreos/ignition/v2 v2.28.0
 	github.com/go-git/go-git/v5 v5.19.3
+	github.com/go-logfmt/logfmt v0.6.1
 	github.com/go-logr/logr v1.4.4
 	github.com/go-openapi/runtime v0.33.4
 	github.com/go-openapi/strfmt v0.27.4
