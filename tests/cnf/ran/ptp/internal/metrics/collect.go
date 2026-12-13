@@ -14,6 +14,26 @@ import (
 	"k8s.io/klog/v2"
 )
 
+const (
+	behaviorNever = iota
+	behaviorStable
+	behaviorInitial
+	behaviorFinal
+	behaviorTransition
+)
+
+const (
+	cardinalityNever = iota
+	cardinalityOnce
+	cardinalityMany
+)
+
+const (
+	metricMatching         = iota
+	metricNotMatching
+	metricNotMatchingValue
+)
+
 // timedSample is an intermediate for flatenning the prometheus matrix data structure.
 type timedSample struct {
 	Metric    model.Metric
@@ -21,13 +41,18 @@ type timedSample struct {
 	Timestamp model.Time
 }
 
-// Collect performs a PromQL range query specificly for published PTP metric within the failed test case time
-// window & writes them to chronologically ordered log file.
-func Collect(
+type ExpectMetric struct {
+	name      string
+	metric    model.Metric
+	values    []model.SampleValue
+	valCursor int
+	behavior  int
+}
+
+func queryTimeRange(
 	client promapiv1.API,
 	timeFrom, timeTo time.Time,
-	logPath string,
-) {
+) (model.Matrix, error) {
 	timeRange := promapiv1.Range{
 		Start: timeFrom,
 		End:   timeTo,
@@ -38,18 +63,32 @@ func Collect(
 
 	res, warns, err := client.QueryRange(context.TODO(), q, timeRange)
 	if err != nil {
-		klog.V(ranparam.LogLevel).Infof("Failed to query the metrics API: %v", err)
-
-		return
+		return nil, err
 	}
 
 	if warns != nil {
-		klog.V(ranparam.LogLevel).Infof("Warnings from query the metrics API: %v", warns)
+		return nil, err
 	}
 
 	matrix, ok := res.(model.Matrix)
 	if !ok {
-		klog.V(ranparam.LogLevel).Infof("Expected type matrix, got %T", res)
+		return nil, fmt.Errorf("Expected type matrix, got %T", res)
+	}
+
+	return matrix, nil
+}
+
+// Collect performs a PromQL range query specificly for published PTP metric within the failed test case time
+// window & writes them to chronologically ordered log file.
+func Collect(
+	client promapiv1.API,
+	timeFrom, timeTo time.Time,
+	logPath string,
+) {
+
+	matrix, err := queryTimeRange(client, timeFrom, timeTo)
+	if err != nil {
+		klog.V(ranparam.LogLevel).Infof("collect time matrix error: %w", err)
 
 		return
 	}
@@ -93,4 +132,42 @@ func Collect(
 
 	klog.V(ranparam.LogLevel).Infof(
 		"PTP Metrics collected successfully, output saved to: %s", logPath)
+}
+
+func ExpectMetrics(
+	client promapiv1.API,
+	timeFrom, timeTo time.Time,
+	expectMetrics []ExpectMetric,
+) error {
+	matrix, err := queryTimeRange(client, timeFrom, timeTo)
+	if err != nil {
+		return err
+	}
+
+	// First we need to locate a metric which is matching.
+	// The metric is constracted by label names & label values key:value pairs.
+
+
+	for _, expectMetric := range expectMetrics {
+		for _, stream := range matrix {
+			matching := metricNotMatching
+			for expectName, expectValue := range expectMetric.metric {
+				gotValue, labelNameOk := stream.Metric[expectName]
+
+				if !labelNameOk {
+					continue
+				}
+
+				if expectValue != gotValue {
+					continue
+				}
+			}
+
+			for _, timedSample := range stream.Values {
+				valEqual := expectMetric.values[expectMetric.valCursor] == timedSample.Value
+			}
+		}
+	}
+
+	return nil
 }
